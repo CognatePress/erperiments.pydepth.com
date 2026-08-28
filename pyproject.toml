@@ -1,0 +1,12 @@
+[project]
+name = "pydepth-experiments"
+version = "0.1.0"
+description = "Reproduction harnesses for the measurements published on pydepth.com"
+requires-python = ">=3.13"
+dependencies = []
+
+[project.optional-dependencies]
+django = ["django==5.1.*"]
+
+[tool.uv]
+package = false
