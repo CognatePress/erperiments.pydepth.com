@@ -15,8 +15,11 @@
 # python:3.15.0-slim-trixie (multi-arch index digest)
 FROM python:3.15.0-slim-trixie@sha256:2da676046630d7bf14c6764ae1143dc7fa0377a53f94bf5a642f0b214aca5bce AS base
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
+# PYTHONDONTWRITEBYTECODE is deliberately not set. The container's root is read-only
+# at run time, so nothing is written either way; what matters is that the stdlib and
+# the installed packages already carry .pyc files (compileall below), so an import
+# unmarshals cached code instead of compiling from source.
+ENV PYTHONUNBUFFERED=1 \
     HOME=/tmp \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_ROOT_USER_ACTION=ignore
@@ -49,7 +52,8 @@ RUN set -eux; \
     find /opt/python-ft -depth \
         \( -type d \( -name test -o -name tests -o -name idle_test \) \
         -o -type f \( -name '*.pyc' -o -name '*.pyo' -o -name 'libpython*.a' \) \) \
-        -exec rm -rf '{}' +
+        -exec rm -rf '{}' +; \
+    /opt/python-ft/bin/python3 -m compileall -q -j 0 /opt/python-ft/lib
 
 
 # ---------------------------------------------------------------------------
@@ -67,7 +71,10 @@ ENTRYPOINT ["python3"]
 FROM base AS default
 
 COPY requirements.txt /tmp/requirements.txt
-RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /tmp/requirements.txt && rm /tmp/requirements.txt
+RUN set -eux; \
+    pip install --no-cache-dir --require-hashes --only-binary=:all: -r /tmp/requirements.txt; \
+    rm /tmp/requirements.txt; \
+    python3 -m compileall -q -j 0 /usr/local/lib/python3.15
 USER 65534:65534
 WORKDIR /tmp
 ENTRYPOINT ["python3"]

@@ -1,13 +1,27 @@
 #!/usr/bin/env bash
-# Run one reproduction script inside the sandbox container (ADR-021).
+# Run one script inside the sandbox container (ADR-021, ADR-023).
 #
 # usage: experiments/sandbox/run.sh [--ft] <repro path>
+#        experiments/sandbox/run.sh [--ft] --archive <harness path>
 #
-# <repro path> is a .py file under experiments/repro/. A relative path is tried
-# against the current directory first, then against the experiments repository
-# root, so both `repro/_smoke/banner.py` (the sources[].harness form, from
-# anywhere) and `banner.py` (from inside repro/_smoke/) work. Only
-# experiments/repro/ is mounted into the container.
+# Reproduction mode (default). <repro path> is a .py file under
+# experiments/repro/. A relative path is tried against the current directory
+# first, then against the experiments repository root, so both
+# `repro/_smoke/banner.py` (the sources[].harness form, from anywhere) and
+# `banner.py` (from inside repro/_smoke/) work. Only experiments/repro/ is
+# mounted into the container, at /repro. The first line of output must be the
+# ADR-021 banner.
+#
+# Archive mode (--archive). <harness path> is a .py file in a subdirectory of
+# experiments/ other than repro/ and sandbox/ (and not under a hidden directory
+# at any depth), resolved the same way. Only that harness's own directory is
+# mounted, read-only, at /harness; the isolation flags are the same. The first
+# line of output must be the ADR-013 banner, `python <version> on <platform>`,
+# optionally followed by a parenthesised build label and then by a comma tail
+# (`, 1 cores, GIL enabled`). Exactly two files are exempt from that check,
+# because ADR-023 records that they print no banner: evalloop/across.py and
+# evalloop/encoding.py. The list is closed; any other file without a banner
+# exits 3.
 #
 # Nothing is executed on the host: the host side of this script only validates
 # the path, starts the container and checks the first line of its output.
@@ -19,9 +33,9 @@
 #                    /usr/local/bin/docker).
 #
 # Exit status: the script's own (137 on timeout); 2 for a usage or path error;
-# 3 when the script exited 0 but its first line of output is not an ADR-013
-# banner. run.sh never adds a line to stdout; the banner problem is reported on
-# stderr.
+# 3 when the script exited 0 but its first line of output is not the banner
+# the mode requires. run.sh never adds a line to stdout; the banner problem is
+# reported on stderr.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -29,15 +43,19 @@ root="$(cd "$here/.." && pwd -P)"
 repro_dir="$root/repro"
 
 usage() {
-  echo "usage: $0 [--ft] <repro path, e.g. repro/_smoke/banner.py>" >&2
+  echo "usage: $0 [--ft] [--archive] <path, e.g. repro/_smoke/banner.py or --archive importtime/phases.py>" >&2
   exit 2
 }
 
 image="pydepth-sandbox:default"
-if [ "${1:-}" = "--ft" ]; then
-  image="pydepth-sandbox:ft"
-  shift
-fi
+archive=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --ft) image="pydepth-sandbox:ft"; shift ;;
+    --archive) archive=1; shift ;;
+    *) break ;;
+  esac
+done
 [ "$#" -eq 1 ] || usage
 arg="$1"
 
@@ -65,15 +83,50 @@ if [ ! -f "$candidate" ]; then
   echo "run.sh: no such file: $arg" >&2
   exit 2
 fi
-resolved="$(cd "$(dirname "$candidate")" && pwd -P)/$(basename "$candidate")"
-case "$resolved" in
-  "$repro_dir"/*.py) ;;
-  *)
-    echo "run.sh: $arg is not a .py file under experiments/repro/" >&2
-    exit 2
-    ;;
-esac
-inner="/repro/${resolved#"$repro_dir"/}"
+resolved_dir="$(cd "$(dirname "$candidate")" && pwd -P)"
+resolved="$resolved_dir/$(basename "$candidate")"
+
+if [ "$archive" = 0 ]; then
+  case "$resolved" in
+    "$repro_dir"/*.py) ;;
+    *)
+      echo "run.sh: $arg is not a .py file under experiments/repro/" >&2
+      exit 2
+      ;;
+  esac
+  mount_src="$repro_dir"
+  mount_dst="/repro"
+  inner="/repro/${resolved#"$repro_dir"/}"
+  check_banner=1
+  # ADR-013 banner, as ADR-021 narrows it:
+  # <impl> <version> (GIL enabled|disabled), <system> <machine>
+  banner_re='^CPython [0-9][^ ]* \(GIL (enabled|disabled)\), [A-Za-z0-9_.-]+ [A-Za-z0-9_.-]+$'
+  banner_hint='CPython <version> (GIL enabled|disabled), <system> <machine>'
+else
+  rel="${resolved#"$root"/}"
+  case "$resolved" in
+    "$root"/repro/* | "$root"/sandbox/* | "$root"/.*/* | "$root"/*/.*/*)
+      echo "run.sh: $arg is under repro/, sandbox/ or a hidden directory; archive mode runs harnesses only" >&2
+      exit 2
+      ;;
+    "$root"/*/*.py) ;;
+    *)
+      echo "run.sh: $arg is not a .py file in a subdirectory of experiments/" >&2
+      exit 2
+      ;;
+  esac
+  mount_src="$resolved_dir"
+  mount_dst="/harness"
+  inner="/harness/$(basename "$resolved")"
+  check_banner=1
+  # ADR-023: these two print no banner; the list is closed.
+  case "$rel" in
+    evalloop/across.py | evalloop/encoding.py) check_banner=0 ;;
+  esac
+  # ADR-013: python <version> on <platform>, an optional "(<build>)" and a ", <tail>" after.
+  banner_re='^python [0-9]+\.[0-9]+[^ ]*( free-threading build)?( \([^)]*\))? on [A-Za-z0-9_.-]+( \([^)]*\))?(, [^ ].*)?$'
+  banner_hint='python <version> on <platform>'
+fi
 
 if [ -n "${DOCKER:-}" ]; then
   docker_bin="$DOCKER"
@@ -88,18 +141,18 @@ if ! "$docker_bin" image inspect "$image" >/dev/null 2>&1; then
   exit 2
 fi
 
-# ADR-013 banner: <impl> <version> (GIL enabled|disabled), <system> <machine>
-banner_re='^CPython [0-9][^ ]* \(GIL (enabled|disabled)\), [A-Za-z0-9_.-]+ [A-Za-z0-9_.-]+$'
-
 # Pass stdout through while remembering whether its first line is a banner.
 # Everything after the first line is copied verbatim by cat; the first line goes
 # through `read -r`, so a missing final newline stays missing but a NUL byte in
 # that line would be dropped. A line with a NUL cannot be a banner, so it ends in
 # the exit 3 failure anyway; a real banner never contains one.
+# With check_banner=0 (the two ADR-023 files) the line is passed through and
+# not checked.
 pass_through() {
   local first="" has_newline=1
   IFS= read -r first || has_newline=0
   if [ "$has_newline" = 0 ] && [ -z "$first" ]; then
+    [ "$check_banner" = 0 ] && return 0
     return 3
   fi
   if [ "$has_newline" = 1 ]; then
@@ -108,6 +161,7 @@ pass_through() {
     printf '%s' "$first"
   fi
   cat
+  [ "$check_banner" = 0 ] && return 0
   [[ $first =~ $banner_re ]] || return 3
 }
 
@@ -126,7 +180,7 @@ set +e
   --pids-limit 256 \
   --cap-drop ALL \
   --security-opt no-new-privileges \
-  --mount "type=bind,source=$repro_dir,target=/repro,readonly" \
+  --mount "type=bind,source=$mount_src,target=$mount_dst,readonly" \
   --entrypoint timeout \
   "$image" -s KILL "$limit" python3 "$inner" | pass_through
 statuses=("${PIPESTATUS[@]}")
@@ -136,7 +190,7 @@ run_rc="${statuses[0]}"
 banner_rc="${statuses[1]}"
 
 if [ "$banner_rc" -ne 0 ]; then
-  echo "run.sh: the first line of output is not an ADR-013 banner (expected: CPython <version> (GIL enabled|disabled), <system> <machine>)" >&2
+  echo "run.sh: the first line of output is not an ADR-013 banner (expected: $banner_hint)" >&2
   if [ "$run_rc" -eq 0 ]; then
     exit 3
   fi
